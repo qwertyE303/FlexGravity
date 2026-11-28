@@ -36,6 +36,7 @@ struct ImDrawList;
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -57,6 +58,8 @@ struct ImDrawList;
 #include "core/TextFormat.h"
 #include "core/Types.h"
 #include "version.h"
+#include "viz/GpuCompute.h"
+#include "viz/GpuMesh.h"
 #include "vt/EngineBindings.h"
 
 namespace core = fg::core;
@@ -160,6 +163,7 @@ struct SheetWorldCache {
 };
 
 class FlexGravityMod;
+class SceneDraw;
 
 class FlexGravityCommand final : public ICommand {
 public:
@@ -188,7 +192,7 @@ public:
     const char *GetID() override { return "FlexGravity"; }
     const char *GetVersion() override { return FLEXGRAVITY_VERSION; }
     const char *GetName() override { return "FlexGravity"; }
-    const char *GetAuthor() override { return "FlexGravity"; }
+    const char *GetAuthor() override { return "Entity_303-E3"; }
     const char *GetDescription() override {
         return "Map-authored gravity fields: uniform, monopole, line, sheet and custom "
                "expression fields.";
@@ -214,13 +218,11 @@ public:
     void OnPreExitLevel() override;
 
     void OnProcess() override;
-#if defined(FLEXGRAVITY_LEGACY_BML)
-    // Fallback submission for the legacy overlay.  The normal path is the
-    // post-sprite callback registered by BmlLegacyOverlay; BML calls OnRender
-    // right after the render context finished the frame, so if the callback
-    // never fired the pending frame is submitted here instead.
+    // Both loaders call this once per rendered frame (BML+ from
+    // ModManager::OnPostRender), so it is the only honest place to measure the
+    // frame period the player sees.  The legacy build also uses it as the
+    // fallback submission point for the overlay.
     void OnRender(CK_RENDER_FLAGS flags) override;
-#endif
     void OnModifyConfig(const char *category, const char *key, IProperty *prop) override;
 
     void OnPhysicalize(CK3dEntity *target, CKBOOL fixed, float friction, float elasticity, float mass,
@@ -245,6 +247,7 @@ public:
     void Reload(IBML *bml);
     void PrintFieldStatus(IBML *bml);
     void PrintVizStatus(IBML *bml);
+    void PrintPerfStatus(IBML *bml);
     // FG_Custom diagnostics.  `hasPoint` false means "evaluate at the ball".
     void PrintCustomStatus(IBML *bml, bool hasPoint, const VxVector &point);
     void PrintExpressionProbe(IBML *bml, bool hasPoint, const VxVector &point,
@@ -268,6 +271,7 @@ public:
     void SetFreeMode(IBML *bml, bool enable);
     bool FreeModeEnabled() const { return m_FreeMode; }
 
+
     bool IsDebugMode() const { return m_DebugMode; }
 
     // Detailed logging needs both switches: DebugMode is the master switch for
@@ -287,11 +291,21 @@ public:
 private:
     CKContext *Context() const { return m_BML ? m_BML->GetCKContext() : nullptr; }
 
+    // Re-checks the prototype function every frame: BML (or a re-registration of the
+    // plugin's behaviors) puts its own function back, which silently drops the chain.
+    void EnsurePhysicalizeChain();
+    static int PhysicalizeHook(const CKBehaviorContext &context);
+    // Called from the physicalize hook, right after the plugin created the rigid body:
+    // installs the field force before the engine's first simulation step of that body.
+    void ApplyFieldForceToNewBody(CK3dEntity *target);
+    // Spare SetPhysicsForce behaviors, created outside script execution so the
+    // physicalize hook never has to allocate a behavior while a script is running.
+    void EnsureForceBehaviorPool();
+
+    // Both are gated by DebugMode && (EnableLog || a command is running).  Nothing
+    // in the mod writes to the log when those switches are off.
     void LogInfo(const char *fmt, ...);
     void LogWarn(const char *fmt, ...);
-    // Writes even when DebugMode/EnableLog are off.  Used only for one-shot
-    // "the feature cannot work at all" diagnostics.
-    void LogAlways(const char *fmt, ...);
     void Warn(const std::string &message);
     void SendMessage(const std::string &message);
 
@@ -345,7 +359,13 @@ private:
     // Linear-scan variant used by the reports only, not by the per-frame path.
     VxVector ComputeSourceAcceleration(const SourceInfo &source, const VxVector &center);
     void UpdateFields();
-
+    // Runs at the start of the physics manager's per-frame step: the world is laid
+    // out, the bodies exist, and nothing has been integrated yet.  This is the only
+    // moment where a force can be in place for the step it belongs to.
+    void OnPhysicsStep();
+    void OnPhysicsStepGuarded();
+    void SetupStepHook();
+    static void StepCallback();
     // Shared by UpdateFields and SampleFieldAtPoint: the acceleration that every
     // active field produces at one point.  A source contributes when it is
     // listed in FG_Global, or in an FG_Local row whose region contains the
@@ -400,6 +420,17 @@ private:
     void ReanchorFieldLines(const VxVector &origin, const VxVector &normal, const VxVector &camera,
                             float spacing);
     void TracePendingFieldLines();
+    // One-shot probe: builds a gradient lattice of the live field and traces a batch of
+    // streamlines on a separate D3D11 device, then compares against the CPU tracer.
+    void RunGpuTraceSelfTest();
+    // Traces one batch of pending lines on the D3D11 device and fills their points.
+    // Returns false when the GPU path is unavailable or the batch did not validate,
+    // in which case the CPU loop handles the frame as before.
+    bool GpuTraceBatch(const VxVector &camera);
+    // Finishes the batch the GPU was tracing during the previous frame.
+    bool CollectGpuBatch(const VxVector &camera);
+    // Line budget in force (raised once the GPU tracer has validated itself).
+    int FieldLineCap() const;
     void PruneFieldLines(const VxVector &camera);
     void DropFieldLines();
     void DrawFieldLines(ImDrawList *draw, CKRenderContext *renderContext, CK3dEntity *ball);
@@ -437,6 +468,9 @@ private:
         bool extracted = false;
         int bandFirst = 0;
         int bandLast = -1;
+        // Level the ball is on, kept separately from floor(potential/step) so that a
+        // ball hovering on a boundary does not re-extract the band every frame.
+        int ballLevel = 0;
         // World-space triangles, three vertices each, sorted far to near by
         // `order` so the translucent surfaces blend in the right order.
         std::vector<VxVector> triangles;
@@ -451,7 +485,8 @@ private:
     void DrawEquipotentials(ImDrawList *draw, CKRenderContext *renderContext, CK3dEntity *ball);
     // Re-selects (nearest first), flattens and batch-projects the triangles that
     // will be drawn this frame.
-    void RebuildEquipotentialDrawCache(CKRenderContext *renderContext, CK3dEntity *ball);
+    void RebuildEquipotentialDrawCache(CKRenderContext *renderContext, CK3dEntity *ball,
+                                       const VxVector &camera, const VxVector &forward);
     // Recomputes the far-to-near order for the current camera.
     void SortEquipotentialTriangles(const VxVector &camera);
 
@@ -461,6 +496,12 @@ private:
     void RefreshFieldTransforms();
     void BuildSourceIndex();
     void ApplyChannelForce(CK3dEntity *entity, const BodyInfo &body, const VxVector &acceleration);
+    // Everything that decides how hard the fields pull one body: free mode, U fields,
+    // local rows, global sources and C fields, in that order.  Shared by the per-step
+    // loop and by the physicalize hook so the formula exists exactly once.
+    bool EvaluateBodyAcceleration(CK3dEntity *entity, const BodyInfo &body, CK_ID freeModeBallId,
+                                  std::vector<char> *rowTouched, VxVector *acceleration);
+    bool HasFields() const;
     void ClearChannelForce(ForceChannel &channel);
     void ClearAllFieldForces();
     void DropAllFieldForces();
@@ -514,6 +555,7 @@ private:
     std::vector<SheetWorldCache> m_SourceSheets;
     std::unordered_map<CK_ID, size_t> m_SourceIndex;
     std::unordered_map<CK_ID, size_t> m_CFieldIndex;
+    std::vector<CKBehavior *> m_ForceBehaviorPool;
     std::vector<char> m_ActiveSources;
     std::vector<char> m_ActiveCFields;
 
@@ -563,9 +605,179 @@ private:
     int m_OverlayContextWidth = 0;
     int m_OverlayContextHeight = 0;
 
+    // --- Overlay timing (stage 0.1) ---------------------------------------
+    // One slot per phase.  A PhaseScope on the stack adds its elapsed
+    // milliseconds to the current window; every kPerfWindowFrames frames the
+    // window is averaged into m_PerfAverageMs and cleared, so `fg debug perf`
+    // reports a steady cost instead of whatever the last frame happened to be.
+    // The peak of the window is kept as well: a 0.2 ms average with a 30 ms
+    // peak is a very different problem from a flat 3 ms.
+    enum OverlayPhase {
+        PerfUpdateEquipotentials = 0,
+        PerfSampleEquipotentials,
+        PerfExtractEquipotentials,
+        PerfRebuildEquipotentials,
+        PerfDrawEquipotentials,
+        PerfUpdateFieldLines,
+        PerfReanchorFieldLines,
+        PerfPruneFieldLines,
+        PerfTraceFieldLines,
+        PerfRebuildFieldLines,
+        PerfDrawFieldLines,
+        PerfDrawArrow,
+        PerfUpdateFields,
+        PerfOverlayFrame,
+        PerfPhaseCount
+    };
+
+    static constexpr int kPerfWindowFrames = 120;
+
+    struct PhaseScope {
+        PhaseScope(FlexGravityMod &mod, int phase);
+        ~PhaseScope();
+        PhaseScope(const PhaseScope &) = delete;
+        PhaseScope &operator=(const PhaseScope &) = delete;
+        FlexGravityMod &m_Mod;
+        int m_Phase;
+        std::chrono::steady_clock::time_point m_Start;
+    };
+
+    // Frame period: OnProcess runs at the simulation rate, OnRender once per
+    // drawn frame.  Both are kept, because a 14 ms overlay only means something
+    // next to the real frame period, not next to the process period.
+    void NoteFrameTick();
+    void NoteRenderTick();
+    void CloseOverlayPerfWindow();
+
+    float m_PerfRenderGapMs = 0.0f;
+    float m_PerfAverageRenderGapMs = 0.0f;
+    std::chrono::steady_clock::time_point m_PerfLastRenderTick{};
+    bool m_PerfRenderTickValid = false;
+    int m_PerfWindowRenderFrames = 0;
+
+    // Surface draw diagnostics, accumulated over one perf window: whether the
+    // surfaces are missing because nothing was selected, or because every
+    // triangle was culled.  Reset when the window closes, so the report describes
+    // the last completed window.
+    // Engine 3D draw path (SceneDraw): geometry goes through the render context
+    // instead of the ImGui draw list, which buys real depth occlusion and removes
+    // the per-frame projection.  `fg debug viz path im` restores the old path.
+    bool UseSceneDraw() const { return m_UseSceneDraw; }
+    bool DrawFieldLines3D(CKRenderContext *renderContext, CK3dEntity *ball);
+    void AppendSceneLineGeometry(const TracedFieldLine &line, const VxVector &camera,
+                                 const VxVector &forward, bool haveForward, float radiusSquared,
+                                 float tolerance);
+    bool DrawEquipotentials3D(CKRenderContext *renderContext, CK3dEntity *ball);
+    // Called from OnRender only: the engine's post-render callback is the one place
+    // where a DrawPrimitive ends up in the frame that is being built.
+    void DrawSceneGeometry3D();
+    int m_FieldLineDrops = 0;
+    // Why the cache was last thrown away: the drop path is cheap to hit by accident
+    // (a weak field sample, a missing ball) and it used to be invisible in the log.
+    const char *m_FieldLineDropReason = "-";
+    // Frames left before another drift-triggered rebuild is allowed, so a bad
+    // measurement cannot turn into a per-frame drop loop again.
+    int m_FieldLineDropCooldown = 0;
+    // Seeds refused by the line cap / the pending backpressure, reported in bulk so
+    // a silently starving lattice shows up in the log.
+    int m_FieldLineSeedSkips = 0;
+    // Measured cost of tracing one line (exponential moving average, milliseconds).
+    // The parallel batch is sized from it so tracing fits its budget instead of
+    // tracing a fixed 96 lines whatever they cost.
+    float m_TraceBatchMsPerLine = 0.0f;
+
+    bool m_UseSceneDraw = true;
+    // A failure disables the 3D path for a moment, not for the rest of the level:
+    // one frame without geometry used to cost the depth test until the next level.
+    float m_SceneDrawRetryAtMs = 0.0f;
+    int m_SceneDrawFailures = 0;
+    bool m_SceneDrawGaveUp = false;
+    std::shared_ptr<SceneDraw> m_SceneDraw;
+    // Geometry lives on the device: uploaded when the traced data changes and drawn
+    // unchanged every frame.  Only a device reset forces a re-upload.
+    GpuMesh m_SceneLineMesh;
+    // Staged rebuild: the world-space line buffer is filled a few milliseconds per
+    // frame; until it is complete the previous buffer keeps being drawn.
+    std::vector<VxVector> m_SceneStageVertices;
+    std::vector<unsigned int> m_SceneStageIndices;
+    size_t m_SceneRebuildCursor = 0;
+    bool m_SceneRebuildPending = false;
+    int m_SceneRebuildVersion = -1;
+    float m_SceneRebuildMs = 0.0f;
+    GpuMesh m_SceneSurfaceMesh;
+    int m_SceneLineMeshVersion = -1;
+    int m_SceneSurfaceMeshVersion = -1;
+    std::vector<VxVector> m_SceneLineVertices;
+    std::vector<unsigned int> m_SceneLineIndices;
+    int m_SceneLineVersion = -1;
+    VxVector m_SceneLineCamera = VxVector(0.0f, 0.0f, 0.0f);
+    float m_SceneLineDistance = 0.0f;
+    std::vector<VxVector> m_SceneSurfaceVertices;
+    std::vector<unsigned int> m_SceneSurfaceIndices;
+    int m_SceneSurfaceVersion = -1;
+    float m_SceneDrawMs = 0.0f;
+    int m_SceneDrawVertices = 0;
+
+    int m_EqDiagSelected = 0;
+    int m_EqDiagDrawn = 0;
+    int m_EqDiagClipReject = 0;
+    int m_EqDiagMarginReject = 0;
+    int m_EqDiagEmptyFrames = 0;
+    int m_PerfAverageRenderFrames = 0;
+
+    // The acceleration log used to be one line per body per frame (16 MB of log
+    // in two minutes of play).  Body forces are now accumulated here and
+    // summarised once per window; the per-body lines are gone.
+    void NoteForceLog(const std::string &name, const VxVector &acceleration);
+    void FlushForceLog();
+    int m_ForceLogCount = 0;
+    float m_ForceLogMax = 0.0f;
+    float m_ForceLogSum = 0.0f;
+    std::string m_ForceLogWorst;
+    std::chrono::steady_clock::time_point m_ForceLogLast{};
+    bool m_ForceLogValid = false;
+
+    float m_PerfFrameMs[PerfPhaseCount] = {};
+    float m_PerfPeakMs[PerfPhaseCount] = {};
+    float m_PerfAverageMs[PerfPhaseCount] = {};
+    float m_PerfWindowPeakMs[PerfPhaseCount] = {};
+    int m_PerfWindowFrames = 0;
+    int m_PerfWindows = 0;
+    float m_PerfFrameGapMs = 0.0f;
+    float m_PerfAverageFrameGapMs = 0.0f;
+    std::chrono::steady_clock::time_point m_PerfLastTick{};
+    bool m_PerfTickValid = false;
+    // Counters that explain the timings: how often the caches were thrown away.
+    int m_PerfRebuildEquipotentialCount = 0;
+    int m_PerfRebuildFieldLineCount = 0;
+    int m_PerfExtractionCount = 0;
+    int m_PerfWindowRebuildEquipotential = 0;
+    int m_PerfWindowRebuildFieldLine = 0;
+    int m_PerfWindowExtraction = 0;
+
     // Field line cache.  Lines live in world space and survive frame to frame;
     // `m_PendingFieldLines` points at the entries that still have to be traced
     // (the unique_ptr keeps those pointers stable while lines are dropped).
+    std::unique_ptr<GpuCompute> m_GpuCompute;
+    bool m_GpuTraceTested = false;
+    bool m_GpuTraceUsable = false;
+    float m_GpuTraceDeviation = 0.0f;
+    bool m_GpuTraceGateChecked = false;
+    bool m_GpuTracePassed = false;
+    bool m_GpuTraceFailed = false;
+    int m_GpuTraceBatchLines = core::kGpuTraceBatchLines;
+    int m_GpuTraceSlowBatches = 0;
+    // Lines covered by the batch currently in flight on the GPU, and the cache epoch it
+    // was submitted in.  A drop increments the epoch, which invalidates the result.
+    std::vector<TracedFieldLine *> m_GpuInFlightLines;
+    unsigned m_GpuInFlightEpoch = 0;
+    unsigned m_FieldLineEpoch = 0;
+    // Rate limit for the "why is nothing being seeded" log.
+    int m_FieldLineIdleLogCooldown = 0;
+    // Frames to wait before the next equipotential extraction (see Constants.h).
+    int m_EquipotentialRebuildCooldown = 0;
+    int m_GpuTraceBatches = 0;
+    float m_GpuTraceBatchMs = 0.0f;
     std::vector<std::unique_ptr<TracedFieldLine>> m_FieldLines;
     std::vector<TracedFieldLine *> m_PendingFieldLines;
     // Draw order, nearest first; rebuilt every frame and reused to keep the
@@ -574,11 +786,22 @@ private:
     size_t m_PendingCursor = 0;
     VxVector m_FieldLineOrigin = VxVector(0.0f, 0.0f, 0.0f);
     VxVector m_FieldLineNormal = VxVector(0.0f, 1.0f, 0.0f);
+    // Basis the current seed lattice is expressed in.  Fixed until it turns too far:
+    // rotating it per re-anchor duplicates lines (see ReanchorFieldLines).
+    VxVector m_SheetFrameNormal = VxVector(0.0f, 1.0f, 0.0f);
+    bool m_SheetFrameValid = false;
     VxVector m_FieldLineAxisU = VxVector(1.0f, 0.0f, 0.0f);
     VxVector m_FieldLineAxisV = VxVector(0.0f, 0.0f, 1.0f);
     VxVector m_FieldLinePruneCamera = VxVector(0.0f, 0.0f, 0.0f);
     bool m_FieldLinePruneValid = false;
     float m_FieldLineSpacing = 0.0f;
+    // The native spacing (before the seed-limit widening) the current cache was
+    // generated with, plus the settings that produced it.  Existing lines are
+    // static world geometry: a wobble of |g| must not invalidate them, only a
+    // real edit or a large drift of the native spacing does.
+    float m_FieldLineNativeSpacing = 0.0f;
+    float m_FieldLineBuiltDensity = -1.0f;
+    float m_FieldLineBuiltViewDistance = -1.0f;
     bool m_FieldLinesAnchored = false;
     int m_FieldLineTraced = 0;
     int m_FieldLineDropped = 0;
@@ -647,5 +870,9 @@ private:
     bool m_TearingDown = false;
     CKBehavior *m_OwnerScript = nullptr;
     bool m_PendingChannelRebuild = false;
+    // Physics steps whose field application faulted (SEH).  Surfaced in the level
+    // log so a silently skipped force cannot hide.
+    int m_StepCallbackFaults = 0;
+    int m_StepIndex = 0;
 };
 

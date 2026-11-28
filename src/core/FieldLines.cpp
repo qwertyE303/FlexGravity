@@ -69,6 +69,10 @@ StepResult TakeStep(const VxVector &point, const VxVector &k1, float step, Field
         return StepResult::Null;
     }
 
+    // RK4, not RK2: the tracer's turn-angle control keeps the step inside the
+    // stability range, but the circular-field regression (a 5 m loop over 100
+    // steps) is only within 1 cm with the fourth-order weights, and the speed
+    // that matters comes from the step limit and the seed lattice instead.
     const VxVector change =
             Scale(Add(Add(k1, Scale(k2, 2.0f)), Add(Scale(k3, 2.0f), k4)), step / 6.0f);
     next = Add(point, change);
@@ -161,10 +165,11 @@ bool TraceFieldLine(const VxVector &seed, FieldEvaluator evaluate, void *context
         return false;
     }
 
-    // Buffers live across calls: tracing is single threaded and a long level
-    // start would otherwise churn the allocator once per line.
-    static std::vector<VxVector> forward;
-    static std::vector<VxVector> backward;
+    // Buffers live across calls: a long level start would otherwise churn the
+    // allocator once per line.  thread_local because tracing is now split over
+    // worker threads.
+    static thread_local std::vector<VxVector> forward;
+    static thread_local std::vector<VxVector> backward;
     forward.clear();
     backward.clear();
     forward.reserve(static_cast<size_t>(options.maxSteps));

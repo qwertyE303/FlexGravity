@@ -276,15 +276,72 @@ VxVector FlexGravityMod::EvaluateActiveFieldsAtPoint(const VxVector &point,
     return acceleration;
 }
 
+bool FlexGravityMod::HasFields() const {
+    return !m_Scan.uFields.empty() || !m_Scan.sources.empty() || !m_Scan.cFields.empty() ||
+           !m_Scan.localRows.empty() || !m_Scan.globalSources.empty();
+}
+
+// One body, all field kinds.  The order is load bearing:
+//   * free mode cancels the engine's own gravity even on a map without fields, and it
+//     deliberately ignores the field sources for the ball;
+//   * U fields are region tests against the body's samples, added as raw vectors;
+//   * local rows, global sources and C fields are one point evaluation at the centre.
+bool FlexGravityMod::EvaluateBodyAcceleration(CK3dEntity *entity, const BodyInfo &body,
+                                              CK_ID freeModeBallId, std::vector<char> *rowTouched,
+                                              VxVector *acceleration) {
+    *acceleration = VxVector(0.0f, 0.0f, 0.0f);
+    if (!entity || body.fixed || !body.physicalized || body.mass <= 0.0f) {
+        return false;
+    }
+
+    // Route C: the engine's gravity is a fixed (0,-20,0); cancel it with the exact
+    // opposite acceleration on the ball's own force channel.
+    if (m_FreeMode && body.objectId == freeModeBallId) {
+        *acceleration = Scale(core::kVanillaGravity, -1.0f);
+        return true;
+    }
+
+    if (!HasFields()) {
+        return false;
+    }
+
+    const BodySamples samples = BuildBodySamples(entity->GetWorldMatrix());
+
+    for (size_t index = 0; index < m_Scan.uFields.size(); ++index) {
+        if (!m_UFieldValid[index]) {
+            continue;
+        }
+        if (ObjectTouchesRegion(m_Scan.uFields[index].region, m_UFieldInverse[index], samples)) {
+            *acceleration = Add(*acceleration, m_Scan.uFields[index].gravity);
+        }
+    }
+
+    if (!m_Scan.localRows.empty() || !m_Scan.globalSources.empty() || !m_Scan.cFields.empty()) {
+        std::vector<char> scratch;
+        std::vector<char> &rows = rowTouched ? *rowTouched : scratch;
+        if (!rowTouched) {
+            rows.assign(m_Scan.localRows.size(), 0);
+        }
+        *acceleration = Add(*acceleration,
+                            EvaluateActiveFieldsAtPoint(samples.Center(), rows, m_ActiveSources,
+                                                        m_ActiveCFields));
+    }
+
+    return true;
+}
+
 void FlexGravityMod::UpdateFields() {
+    FlexGravityMod::PhaseScope updateScope(*this, PerfUpdateFields);
+    // The channel force is persistent: the physics manager applies it again at every
+    // simulation step until it is unset, exactly like the engine's own gravity.  This
+    // function therefore only has to write the *value*, once per physics step worth of
+    // time.  Measured on 10 fps vs 264 fps with a uniform FG_U field: identical.
     if (!m_Scan.ran) {
         ClearAllFieldForces();
         return;
     }
 
-    const bool hasFields = !m_Scan.uFields.empty() || !m_Scan.sources.empty() ||
-                           !m_Scan.cFields.empty() || !m_Scan.localRows.empty() ||
-                           !m_Scan.globalSources.empty();
+    const bool hasFields = HasFields();
     if (!hasFields && !m_FreeMode) {
         ClearAllFieldForces();
         return;
@@ -314,37 +371,9 @@ void FlexGravityMod::UpdateFields() {
             continue;
         }
 
-        if (m_FreeMode && body.objectId == freeModeBallId) {
-            // Route C: the engine's gravity is a fixed (0,-20,0); cancel it with
-            // the exact opposite acceleration on the ball's own force channel.
-            // Field sources are skipped for the ball while freemode is on.
-            const VxVector acceleration = Scale(core::kVanillaGravity, -1.0f);
-            ApplyChannelForce(entity, body, acceleration);
-            touched.insert(body.objectId);
-            ++affected;
-            continue;
-        }
-
-        if (!hasFields) {
-            continue;
-        }
-
-        const BodySamples samples = BuildBodySamples(entity->GetWorldMatrix());
         VxVector acceleration(0.0f, 0.0f, 0.0f);
-
-        for (size_t index = 0; index < m_Scan.uFields.size(); ++index) {
-            if (!m_UFieldValid[index]) {
-                continue;
-            }
-            if (ObjectTouchesRegion(m_Scan.uFields[index].region, m_UFieldInverse[index], samples)) {
-                acceleration = Add(acceleration, m_Scan.uFields[index].gravity);
-            }
-        }
-
-        if (!m_Scan.localRows.empty() || !m_Scan.globalSources.empty() || !m_Scan.cFields.empty()) {
-            acceleration = Add(acceleration,
-                               EvaluateActiveFieldsAtPoint(samples.Center(), rowTouched,
-                                                           m_ActiveSources, m_ActiveCFields));
+        if (!EvaluateBodyAcceleration(entity, body, freeModeBallId, &rowTouched, &acceleration)) {
+            continue;
         }
 
         if (LengthSquared(acceleration) <= kNoAccelerationSquared) {

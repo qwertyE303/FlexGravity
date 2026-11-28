@@ -20,7 +20,7 @@
 # ===========================================================================
 cmake_minimum_required(VERSION 3.20)
 
-project(FlexGravityBmlOld VERSION 0.1.0 LANGUAGES CXX)
+project(FlexGravityBmlOld VERSION 0.1.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -77,9 +77,11 @@ add_library(FlexGravityBmlOld SHARED
         ${SRC}/scan/Scanner.cpp
         ${SRC}/viz/FieldSampler.cpp
         ${SRC}/viz/Overlay.cpp
+        ${SRC}/viz/OverlayPerf.cpp
         ${SRC}/vt/EngineAccess.cpp
         ${SRC}/vt/EngineBindings.cpp
         ${SRC}/vt/ForceBackend.cpp
+        ${SRC}/vt/StepHook.cpp
         ${SRC}/vt/Geometry.cpp
         ${FLEXGRAVITY_CORE_SOURCES}
         # Legacy host layer.

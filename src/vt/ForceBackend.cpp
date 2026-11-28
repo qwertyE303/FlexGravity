@@ -15,7 +15,16 @@ CKBehavior *FlexGravityMod::GetOrCreateForceBehavior(ForceChannel &channel) {
         return nullptr;
     }
 
-    CKBehavior *behavior = ExecuteBB::CreateSetPhysicsForce(ownerScript);
+    // Spare behaviors first: the physicalize hook needs a force behavior while a level
+    // script is still executing, and allocating one there would mutate the script that
+    // is being traversed.  The pool is filled outside script execution.
+    CKBehavior *behavior = nullptr;
+    if (!m_ForceBehaviorPool.empty()) {
+        behavior = m_ForceBehaviorPool.back();
+        m_ForceBehaviorPool.pop_back();
+    } else {
+        behavior = ExecuteBB::CreateSetPhysicsForce(ownerScript);
+    }
     if (!behavior) {
         m_ForceBackendFailed = true;
         LogWarn("Cannot create SetPhysicsForce behavior");
@@ -28,6 +37,30 @@ CKBehavior *FlexGravityMod::GetOrCreateForceBehavior(ForceChannel &channel) {
     }
     ++m_PendingChannelsCreated;
     return behavior;
+}
+
+void FlexGravityMod::EnsureForceBehaviorPool() {
+    constexpr size_t kPoolTarget = 32;
+    constexpr size_t kPoolLowWater = 8;
+    if (m_ForceBackendFailed || !m_BML || m_ForceBehaviorPool.size() >= kPoolLowWater) {
+        return;
+    }
+    CKBehavior *ownerScript = m_BML->GetScriptByName("Level_Init");
+    if (!ownerScript) {
+        return;
+    }
+    if (!m_OwnerScript) {
+        m_OwnerScript = ownerScript;
+    }
+    while (m_ForceBehaviorPool.size() < kPoolTarget) {
+        CKBehavior *behavior = ExecuteBB::CreateSetPhysicsForce(ownerScript);
+        if (!behavior) {
+            m_ForceBackendFailed = true;
+            LogWarn("Cannot pre-create SetPhysicsForce behavior");
+            return;
+        }
+        m_ForceBehaviorPool.push_back(behavior);
+    }
 }
 
 void FlexGravityMod::ClearChannelForce(ForceChannel &channel) {
@@ -85,20 +118,9 @@ void FlexGravityMod::ApplyChannelForce(CK3dEntity *entity, const BodyInfo &body,
         channel.lastMass = 0.0f;
     }
 
-    const VxVector delta = Subtract(channel.lastAcceleration, acceleration);
-    if (channel.active && channel.lastMass == body.mass && LengthSquared(delta) <= kNoAccelerationSquared) {
-        return;
-    }
-
     CKBehavior *behavior = GetOrCreateForceBehavior(channel);
     if (!behavior) {
         return;
-    }
-
-    if (channel.active) {
-        behavior->ActivateInput(1);
-        behavior->Execute(0);
-        channel.active = false;
     }
 
     CKParameterIn *targetParameter = behavior->GetTargetParameter();
@@ -136,6 +158,12 @@ void FlexGravityMod::ApplyChannelForce(CK3dEntity *entity, const BodyInfo &body,
 #else
     ExecuteBB::PhysicsWakeUp(entity);
 #endif
+    // The plugin does not replace an armed force: writing again on a body that already
+    // carries one leaves the old value in place (measured -- a body kept the force it
+    // got on the frame it entered a field, whatever was written afterwards).  Every
+    // update therefore has to clear the stored force before setting the new one.
+    behavior->ActivateInput(1);
+    behavior->Execute(0);
     behavior->ActivateInput(0);
     behavior->Execute(0);
 
@@ -144,8 +172,9 @@ void FlexGravityMod::ApplyChannelForce(CK3dEntity *entity, const BodyInfo &body,
     channel.lastMass = body.mass;
 
     if (DebugLogging()) {
-        LogInfo("Field force: %s accel=(%.4f, %.4f, %.4f) raw=%.4f",
-                body.objectName.c_str(), acceleration.x, acceleration.y, acceleration.z, rawValue);
+        // One line per body per frame was ~2500 lines/second on a 10-body level
+        // (16 MB of log in two minutes).  Accumulate; FlushForceLog summarises.
+        NoteForceLog(body.objectName, acceleration);
     }
 }
 

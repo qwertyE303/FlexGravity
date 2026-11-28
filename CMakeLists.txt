@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(FlexGravity VERSION 0.1.0 LANGUAGES CXX)
+project(FlexGravity VERSION 0.1.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -59,9 +59,15 @@ add_library(FlexGravity SHARED
         src/viz/FieldSampler.cpp
         src/viz/Overlay.cpp
         src/viz/OverlayHostBmlPlus.cpp
+        src/viz/OverlayPerf.cpp
+    src/viz/SceneDraw.cpp
+    src/viz/GpuMesh.cpp
+    src/viz/GpuCompute.cpp
+    src/viz/GpuTrace.cpp
         src/vt/EngineAccess.cpp
         src/vt/EngineBindings.cpp
         src/vt/ForceBackend.cpp
+        src/vt/StepHook.cpp
         src/vt/Geometry.cpp
         ${FLEXGRAVITY_CORE_SOURCES}
 )
@@ -79,6 +85,10 @@ target_link_libraries(FlexGravity PRIVATE
         "${BML_SDK_DIR}/lib/BMLPlus.lib"
         "${VT_SDK_DIR}/Lib/CK2.lib"
         "${VT_SDK_DIR}/Lib/VxMath.lib"
+        # Optional D3D11 compute backend: a second device inside the process, used for
+        # data only. It never draws, so the engine path keeps the depth buffer.
+        d3d11
+        d3dcompiler
 )
 
 target_compile_definitions(FlexGravity PRIVATE

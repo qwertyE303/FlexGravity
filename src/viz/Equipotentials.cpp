@@ -5,10 +5,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <thread>
 #include <vector>
 
 #include "core/Constants.h"
 #include "core/MarchingTetrahedra.h"
+#include "viz/SceneDraw.h"
 
 // Equipotential overlay: surfaces of constant potential, extracted from a
 // regular lattice that spans the view sphere.
@@ -41,6 +43,86 @@ float LevelStepFor(float density) {
 // Half-transparent yellow: the surfaces are context, not the thing being read.
 // The alpha is per sheet; the band above keeps at most seven of them stacked.
 constexpr ImU32 kSurfaceColor = IM_COL32(250, 210, 90, fg::core::kEquipotentialSurfaceAlpha);
+
+// Marching tetrahedra emits a triangle soup: every triangle carries its own
+// copies of the shared vertices, and the silhouette is a chain of flat 6 m
+// patches.  Welding the soup by position and averaging each welded vertex with
+// its neighbours rounds that silhouette without touching the topology (the
+// level a triangle belongs to is untouched, only positions move).
+struct WeldEntry {
+    int x = 0;
+    int y = 0;
+    int z = 0;
+    VxVector position = VxVector(0.0f, 0.0f, 0.0f);
+    VxVector sum = VxVector(0.0f, 0.0f, 0.0f);
+    int neighbours = 0;
+};
+
+size_t WeldHash(int x, int y, int z) {
+    return static_cast<size_t>(x) * 73856093u ^ static_cast<size_t>(y) * 19349663u ^
+           static_cast<size_t>(z) * 83492791u;
+}
+
+void SmoothTriangleSoup(std::vector<VxVector> &triangles, float blend) {
+    if (!(blend > 0.0f) || triangles.size() < 6) {
+        return;
+    }
+    // 1/64 m welding tolerance: marching tetrahedra shares exact positions, so a
+    // coarse grid is enough and collisions are verified by the stored key.
+    const float scale = 64.0f;
+    std::vector<WeldEntry> entries;
+    entries.reserve(triangles.size());
+    std::unordered_map<size_t, std::vector<size_t>> table;
+    table.reserve(triangles.size() * 2);
+    std::vector<size_t> welded(triangles.size(), 0);
+
+    for (size_t index = 0; index < triangles.size(); ++index) {
+        const VxVector &point = triangles[index];
+        const int x = static_cast<int>(std::floor(point.x * scale));
+        const int y = static_cast<int>(std::floor(point.y * scale));
+        const int z = static_cast<int>(std::floor(point.z * scale));
+        const size_t hash = WeldHash(x, y, z);
+        size_t found = entries.size();
+        for (size_t candidate : table[hash]) {
+            if (entries[candidate].x == x && entries[candidate].y == y && entries[candidate].z == z) {
+                found = candidate;
+                break;
+            }
+        }
+        if (found == entries.size()) {
+            WeldEntry entry;
+            entry.x = x;
+            entry.y = y;
+            entry.z = z;
+            entry.position = point;
+            table[hash].push_back(entries.size());
+            entries.push_back(entry);
+            found = entries.size() - 1;
+        }
+        welded[index] = found;
+    }
+
+    for (size_t triangle = 0; triangle + 2 < triangles.size(); triangle += 3) {
+        for (int edge = 0; edge < 3; ++edge) {
+            WeldEntry &a = entries[welded[triangle + edge]];
+            WeldEntry &b = entries[welded[triangle + (edge + 1) % 3]];
+            a.sum = Add(a.sum, b.position);
+            ++a.neighbours;
+            b.sum = Add(b.sum, a.position);
+            ++b.neighbours;
+        }
+    }
+
+    for (size_t index = 0; index < triangles.size(); ++index) {
+        const WeldEntry &entry = entries[welded[index]];
+        if (entry.neighbours == 0) {
+            continue;
+        }
+        const float inverse = 1.0f / static_cast<float>(entry.neighbours);
+        const VxVector average(entry.sum.x * inverse, entry.sum.y * inverse, entry.sum.z * inverse);
+        triangles[index] = Add(entry.position, Scale(Subtract(average, entry.position), blend));
+    }
+}
 
 } // namespace
 
@@ -157,30 +239,61 @@ void FlexGravityMod::UpdateEquipotentials(CK3dEntity *ball) {
     }
 
     if (cache.filled < total) {
-        const auto start = Clock::now();
-        size_t sampled = 0;
-        while (cache.cursor < total) {
-            const size_t index = cache.cursor++;
-            if (cache.validSample[index]) {
-                continue;
-            }
-            const int x = static_cast<int>(index % static_cast<size_t>(points));
-            const int y =
-                    static_cast<int>((index / static_cast<size_t>(points)) % static_cast<size_t>(points));
-            const int z = static_cast<int>(index / (static_cast<size_t>(points) * points));
-            cache.values[index] = PotentialAtPoint(
-                    VxVector(origin.x + static_cast<float>(x) * cellSize,
-                             origin.y + static_cast<float>(y) * cellSize,
-                             origin.z + static_cast<float>(z) * cellSize));
-            cache.validSample[index] = 1;
-            ++cache.filled;
-            if ((++sampled & 0x3F) == 0) {
-                const float elapsed = std::chrono::duration<float>(Clock::now() - start).count();
-                if (elapsed >= core::kEquipotentialSampleBudgetSeconds) {
-                    break;
+        FlexGravityMod::PhaseScope sampleScope(*this, PerfSampleEquipotentials);
+        // Sampling the lattice is pure math over read-only level data and every index owns
+        // its own slot, so it splits cleanly over worker threads.  Strided partitioning
+        // (index % workers) keeps the load even even when the lattice was partially filled
+        // by the sliding window.  cache.cursor is only bookkeeping from here on.
+        const unsigned int hardware = std::thread::hardware_concurrency();
+        const int workers = static_cast<int>((std::min)(8u, (std::max)(1u, hardware)));
+        const auto fillRange = [&](int worker) {
+            const auto start = Clock::now();
+            size_t sampled = 0;
+            for (size_t index = static_cast<size_t>(worker); index < total;
+                 index += static_cast<size_t>(workers)) {
+                if (cache.validSample[index]) {
+                    continue;
+                }
+                const int x = static_cast<int>(index % static_cast<size_t>(points));
+                const int y = static_cast<int>((index / static_cast<size_t>(points)) %
+                                               static_cast<size_t>(points));
+                const int z = static_cast<int>(index / (static_cast<size_t>(points) * points));
+                cache.values[index] = PotentialAtPoint(
+                        VxVector(origin.x + static_cast<float>(x) * cellSize,
+                                 origin.y + static_cast<float>(y) * cellSize,
+                                 origin.z + static_cast<float>(z) * cellSize));
+                cache.validSample[index] = 1;
+                ++sampled;
+                if ((sampled & 0x3F) == 0) {
+                    const float elapsed =
+                            std::chrono::duration<float>(Clock::now() - start).count();
+                    if (elapsed >= core::kEquipotentialSampleBudgetSeconds) {
+                        break;
+                    }
                 }
             }
+            return sampled;
+        };
+        std::vector<std::thread> threads;
+        std::vector<size_t> produced(static_cast<size_t>(workers), 0);
+        if (workers > 1 && total >= 512) {
+            threads.reserve(static_cast<size_t>(workers));
+            for (int worker = 1; worker < workers; ++worker) {
+                threads.emplace_back([&, worker]() {
+                    produced[static_cast<size_t>(worker)] = fillRange(worker);
+                });
+            }
+            produced[0] = fillRange(0);
+            for (std::thread &thread : threads) {
+                thread.join();
+            }
+        } else {
+            produced[0] = fillRange(0);
         }
+        for (size_t count : produced) {
+            cache.filled += count;
+        }
+        cache.cursor = static_cast<size_t>(cache.filled) >= total ? total : 0;
         m_EquipotentialSamples = static_cast<int>(cache.filled);
     }
 
@@ -189,21 +302,45 @@ void FlexGravityMod::UpdateEquipotentials(CK3dEntity *ball) {
     const float step = LevelStepFor(m_EquipotentialDensity);
     const VxVector ballCentre = ball->GetWorldMatrix() * VxVector(0.0f, 0.0f, 0.0f);
     const float ballPotential = PotentialAtPoint(ballCentre);
-    const int ballLevel =
-            step > 0.0f ? static_cast<int>(std::floor(ballPotential / step)) : 0;
+    int ballLevel = step > 0.0f ? static_cast<int>(std::floor(ballPotential / step)) : 0;
+    if (step > 0.0f && cache.extracted && cache.levelStep == step) {
+        // Hysteresis: the ball's potential oscillates around a level boundary while it
+        // rolls, and a plain floor() re-extracted 36000 triangles ten times a second
+        // (band 2..8 -> 3..9 -> 4..10 in the log).  Stay on the current level until the
+        // ball is a margin past its centre.
+        const float continuous = ballPotential / step;
+        const float delta = continuous - (static_cast<float>(cache.ballLevel) + 0.5f);
+        if (std::fabs(delta) <= 0.5f + core::kEquipotentialBandHysteresis) {
+            ballLevel = cache.ballLevel;
+        }
+    }
     const int bandFirst = ballLevel - core::kEquipotentialBandHalf;
     const int bandLast = ballLevel + core::kEquipotentialBandHalf;
 
-    if (cache.filled >= total &&
+    if (m_EquipotentialRebuildCooldown > 0) {
+        --m_EquipotentialRebuildCooldown;
+    }
+    // The extraction is CPU work on the render thread (marching + smoothing + sort) and a
+    // dense band can cost several milliseconds.  When the last one was expensive, wait a
+    // few frames before the next one instead of rebuilding on every crossing.
+    if (cache.filled >= total && m_EquipotentialRebuildCooldown == 0 &&
         (!cache.extracted || cache.bandFirst != bandFirst || cache.bandLast != bandLast ||
          cache.levelStep != step)) {
         cache.bandFirst = bandFirst;
         cache.bandLast = bandLast;
+        cache.ballLevel = ballLevel;
         ExtractEquipotentials();
+        const float buildMs = m_Equipotentials.lastBuildMs;
+        m_EquipotentialRebuildCooldown =
+                buildMs > core::kEquipotentialRebuildBudgetMs
+                        ? (std::min)(30, static_cast<int>(buildMs / core::kEquipotentialRebuildBudgetMs))
+                        : 0;
     }
 }
 
 void FlexGravityMod::ExtractEquipotentials() {
+    FlexGravityMod::PhaseScope extractScope(*this, PerfExtractEquipotentials);
+    ++m_PerfExtractionCount;
     EquipotentialCache &cache = m_Equipotentials;
     const auto start = Clock::now();
     const int points = cache.cells + 1;
@@ -253,22 +390,31 @@ void FlexGravityMod::ExtractEquipotentials() {
         levels.push_back(iso);
     }
 
+    // Always record how many levels the band actually produced: a stale count
+    // hides the case where the ball's band no longer intersects the lattice.
+    cache.levels = static_cast<int>(levels.size());
     if (!levels.empty()) {
         core::ExtractIsosurfaces(cache.values.data(), points, points, points, cache.origin,
                                  cache.cellSize, levels.data(), static_cast<int>(levels.size()),
                                  cache.triangles);
-        cache.levels = static_cast<int>(levels.size());
     }
     // Defensive cap: the band is bounded, but a tiny cell size could still ask
     // for more triangles than the draw list should ever see.
     if (cache.triangles.size() / 3 > static_cast<size_t>(core::kEquipotentialMaxTriangles)) {
         cache.triangles.resize(static_cast<size_t>(core::kEquipotentialMaxTriangles) * 3);
     }
+    SmoothTriangleSoup(cache.triangles, core::kEquipotentialSmoothBlend);
 
     const VxVector camera = CameraPosition(m_BML ? m_BML->GetRenderContext() : nullptr);
     SortEquipotentialTriangles(camera);
 
     cache.extracted = true;
+    // One line per extraction: the band, the lattice range it was clamped to and
+    // the triangle count together say whether "the surfaces did not appear" is
+    // "the band misses the lattice" (0 triangles) or a drawing problem.
+    LogInfo("equipotentials: cells=%d band=%d..%d levels=%zu triangles=%zu (lattice %.2f..%.2f)",
+            cache.cells, cache.bandFirst, cache.bandLast, levels.size(), cache.triangles.size(),
+            lowest, highest);
     m_EquipotentialTriangles = static_cast<int>(cache.triangles.size() / 3);
     m_EquipotentialLevels = cache.levels;
     cache.lastBuildMs = std::chrono::duration<float>(Clock::now() - start).count() * 1000.0f;
@@ -304,7 +450,10 @@ void FlexGravityMod::SortEquipotentialTriangles(const VxVector &camera) {
 // order), flattens them into the ball's space and projects the whole array in
 // one engine call.
 void FlexGravityMod::RebuildEquipotentialDrawCache(CKRenderContext *renderContext,
-                                                    CK3dEntity *ball) {
+                                                    CK3dEntity *ball, const VxVector &camera,
+                                                    const VxVector &forward) {
+    FlexGravityMod::PhaseScope rebuildScope(*this, PerfRebuildEquipotentials);
+    ++m_PerfRebuildEquipotentialCount;
     m_EqDraw.clear();
     m_EqLocal.clear();
     m_EqScreen.clear();
@@ -317,9 +466,21 @@ void FlexGravityMod::RebuildEquipotentialDrawCache(CKRenderContext *renderContex
         return;
     }
 
+    // Cull the triangles that sit entirely behind the eye here, in world space,
+    // where the answer is exact.  The engine's per-vertex clip flags were used for
+    // this and are not usable: whatever their polarity, the old test rejected 98%
+    // of every selected triangle (measured: selected=58.4M drawn=0.64M over one
+    // session), which is why the surfaces only ever appeared as a few fragments.
     const size_t limit = static_cast<size_t>(core::kEquipotentialTriangleBudget);
     for (size_t index = cache.order.size(); index-- > 0 && m_EqDraw.size() < limit;) {
-        m_EqDraw.push_back(cache.order[index]);
+        const unsigned int triangle = cache.order[index];
+        const size_t base = static_cast<size_t>(triangle) * 3;
+        if (core::Dot(Subtract(cache.triangles[base], camera), forward) <= 0.0f &&
+            core::Dot(Subtract(cache.triangles[base + 1], camera), forward) <= 0.0f &&
+            core::Dot(Subtract(cache.triangles[base + 2], camera), forward) <= 0.0f) {
+            continue;
+        }
+        m_EqDraw.push_back(triangle);
     }
     std::reverse(m_EqDraw.begin(), m_EqDraw.end());
 
@@ -351,6 +512,13 @@ void FlexGravityMod::DrawEquipotentials(ImDrawList *draw, CKRenderContext *rende
     // The triangles of the previous lattice are kept while a new one is being
     // filled, so crossing a cell boundary does not blank the overlay for a frame.
     if (!draw || !renderContext || !ball || cache.triangles.empty()) {
+        ++m_EqDiagEmptyFrames;
+        return;
+    }
+
+    // The engine 3D path owns the surfaces whenever it is active; it is drawn from
+    // OnRender, not from here.  This is the fallback only.
+    if (UseSceneDraw()) {
         return;
     }
 
@@ -368,10 +536,10 @@ void FlexGravityMod::DrawEquipotentials(ImDrawList *draw, CKRenderContext *rende
     const VxVector ballCentre = ball->GetWorldMatrix() * VxVector(0.0f, 0.0f, 0.0f);
     const VxMatrix view = CameraWorldMatrix(renderContext);
 
+    // As with the field lines, the projected cache only depends on the geometry
+    // and the view: the ball is the projection reference, not an input.
     const bool fresh = m_EqCacheValid && m_EqVersion == m_EqCacheVersion &&
                        std::memcmp(&view, &m_EqCacheView, sizeof(VxMatrix)) == 0 &&
-                       m_EqCacheBall.x == ballCentre.x && m_EqCacheBall.y == ballCentre.y &&
-                       m_EqCacheBall.z == ballCentre.z &&
                        m_EqCacheDisplayWidth == io.DisplaySize.x &&
                        m_EqCacheDisplayHeight == io.DisplaySize.y &&
                        m_EqCacheContextWidth == contextWidth &&
@@ -384,7 +552,7 @@ void FlexGravityMod::DrawEquipotentials(ImDrawList *draw, CKRenderContext *rende
                     core::kEquipotentialResortDistance * core::kEquipotentialResortDistance) {
             SortEquipotentialTriangles(camera);
         }
-        RebuildEquipotentialDrawCache(renderContext, ball);
+        RebuildEquipotentialDrawCache(renderContext, ball, camera, Subtract(ballCentre, camera));
         m_EqCacheView = view;
         m_EqCacheBall = ballCentre;
         m_EqCacheDisplayWidth = io.DisplaySize.x;
@@ -394,6 +562,7 @@ void FlexGravityMod::DrawEquipotentials(ImDrawList *draw, CKRenderContext *rende
         m_EqCacheVersion = m_EqVersion;
     }
     if (m_EqScreen.empty() || m_EqClip.size() != m_EqScreen.size()) {
+        ++m_EqDiagEmptyFrames;
         return;
     }
 
@@ -412,9 +581,8 @@ void FlexGravityMod::DrawEquipotentials(ImDrawList *draw, CKRenderContext *rende
         const size_t base = index * 3;
         // All three corners outside the same frustum plane: the triangle cannot
         // appear on screen.
-        if ((m_EqClip[base] & m_EqClip[base + 1] & m_EqClip[base + 2]) & VXCLIP_ALL) {
-            continue;
-        }
+        // No clip-flag test here: see RebuildEquipotentialDrawCache.  The margin
+        // test below plus the world-space eye culling already cover that case.
         const ImVec2 a(m_EqScreen[base].x * scaleX, m_EqScreen[base].y * scaleY);
         const ImVec2 b(m_EqScreen[base + 1].x * scaleX, m_EqScreen[base + 1].y * scaleY);
         const ImVec2 c(m_EqScreen[base + 2].x * scaleX, m_EqScreen[base + 2].y * scaleY);
@@ -426,6 +594,7 @@ void FlexGravityMod::DrawEquipotentials(ImDrawList *draw, CKRenderContext *rende
             (a.y < -margin && b.y < -margin && c.y < -margin) ||
             (a.y > io.DisplaySize.y + margin && b.y > io.DisplaySize.y + margin &&
              c.y > io.DisplaySize.y + margin)) {
+            ++m_EqDiagMarginReject;
             continue;
         }
 
@@ -439,4 +608,87 @@ void FlexGravityMod::DrawEquipotentials(ImDrawList *draw, CKRenderContext *rende
 
     draw->Flags = savedFlags;
     m_EquipotentialTriangles = drawn;
+    m_EqDiagSelected += static_cast<int>(m_EqDraw.size());
+    m_EqDiagDrawn += drawn;
+    if (drawn == 0) {
+        ++m_EqDiagEmptyFrames;
+    }
+}
+
+// Engine 3D path: the extracted triangle soup goes straight to the render
+// context, depth tested against the scene and blended without depth writes.  The
+// blend order is the extraction order rather than the per-camera painter sort the
+// 2D path needs: with a real depth buffer the wrong sheet order is a subtle
+// colour error instead of a hole.
+bool FlexGravityMod::DrawEquipotentials3D(CKRenderContext *renderContext, CK3dEntity *ball) {
+    FlexGravityMod::PhaseScope scope(*this, PerfDrawEquipotentials);
+    const EquipotentialCache &cache = m_Equipotentials;
+    if (!renderContext || !ball) {
+        return false;
+    }
+    if (cache.triangles.size() < 3) {
+        // No surface in the band right now: nothing to draw, not a failure.
+        return true;
+    }
+    if (!m_SceneDraw) {
+        m_SceneDraw = std::make_shared<SceneDraw>();
+    }
+
+    if (m_SceneSurfaceVersion != m_EqVersion ||
+        m_SceneSurfaceVertices.size() != cache.triangles.size()) {
+        m_SceneSurfaceVertices = cache.triangles;
+        m_SceneSurfaceIndices.resize(cache.triangles.size());
+        for (size_t index = 0; index < cache.triangles.size(); ++index) {
+            m_SceneSurfaceIndices[index] = static_cast<unsigned int>(index);
+        }
+        m_SceneSurfaceVersion = m_EqVersion;
+    }
+    if (m_SceneSurfaceIndices.size() < 3) {
+        // Nothing to draw is not a failure: reporting one here disabled the whole
+        // 3D path (field lines included) with an empty error string.
+        return true;
+    }
+
+    // 250,210,90 at the configured alpha, in the engine's 0xAARRGGBB layout.
+    const CKDWORD color = (static_cast<CKDWORD>(core::kEquipotentialSurfaceAlpha) << 24) | 0x00FAD25Au;
+    const auto start = Clock::now();
+    if (!m_SceneDraw->Begin(renderContext)) {
+        return false;
+    }
+    bool drew = false;
+    CKRenderManager *manager =
+            (m_BML && m_BML->GetCKContext()) ? m_BML->GetCKContext()->GetRenderManager() : nullptr;
+    // The triangles only change when a new band is extracted: upload then, draw the
+    // resident buffer every frame.
+    if (m_SceneSurfaceMeshVersion != m_SceneSurfaceVersion || m_SceneSurfaceMesh.Empty()) {
+        m_SceneSurfaceMeshVersion = -1;
+        if (manager &&
+            m_SceneSurfaceMesh.Upload(manager, renderContext, m_SceneSurfaceVertices.data(),
+                                      static_cast<int>(m_SceneSurfaceVertices.size()),
+                                      m_SceneSurfaceIndices.data(),
+                                      static_cast<int>(m_SceneSurfaceIndices.size()), color,
+                                      VX_TRIANGLELIST)) {
+            m_SceneSurfaceMeshVersion = m_SceneSurfaceVersion;
+        }
+    }
+    if (m_SceneSurfaceMeshVersion == m_SceneSurfaceVersion && !m_SceneSurfaceMesh.Empty()) {
+        m_SceneDraw->BlendForSurfaces();
+        drew = m_SceneSurfaceMesh.Draw(renderContext);
+        if (!drew) {
+            m_SceneSurfaceMesh.Release(manager);
+            m_SceneSurfaceMeshVersion = -1;
+        }
+    }
+    if (!drew) {
+        drew = m_SceneDraw->Triangles(
+                m_SceneSurfaceVertices.data(), static_cast<int>(m_SceneSurfaceVertices.size()),
+                m_SceneSurfaceIndices.data(), static_cast<int>(m_SceneSurfaceIndices.size()), color);
+    }
+    m_SceneDraw->End();
+    m_SceneDrawMs += std::chrono::duration<float>(Clock::now() - start).count() * 1000.0f;
+    m_SceneDrawVertices += m_SceneSurfaceMesh.Empty()
+                                   ? m_SceneDraw->VertexCount()
+                                   : m_SceneSurfaceMesh.VertexCount();
+    m_EquipotentialTriangles = static_cast<int>(m_SceneSurfaceIndices.size() / 3);
+    return drew;
 }

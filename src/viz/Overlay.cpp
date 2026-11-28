@@ -96,7 +96,7 @@ void FlexGravityMod::DrawOverlayFrame() {
         ++m_OverlayPaused;
         if (!m_OverlayGateWarned && ++m_OverlayGateFrames >= 120) {
             m_OverlayGateWarned = true;
-            LogAlways("overlay: not drawn for %d frames (paused, noContext=%d)",
+            LogWarn("overlay: not drawn for %d frames (paused, noContext=%d)",
                       m_OverlayGateFrames, m_OverlayNoContext);
         }
         return;
@@ -105,7 +105,7 @@ void FlexGravityMod::DrawOverlayFrame() {
         ++m_OverlayNoContext;
         if (!m_OverlayGateWarned && ++m_OverlayGateFrames >= 120) {
             m_OverlayGateWarned = true;
-            LogAlways("overlay: not drawn for %d frames (no ImGui context; paused=%d)",
+            LogWarn("overlay: not drawn for %d frames (no ImGui context; paused=%d)",
                       m_OverlayGateFrames, m_OverlayPaused);
         }
         return;
@@ -115,8 +115,13 @@ void FlexGravityMod::DrawOverlayFrame() {
     if (!OverlayHost::BeginFrame()) {
         return;
     }
-    DrawOverlay();
+    {
+        FlexGravityMod::PhaseScope frameScope(*this, PerfOverlayFrame);
+        DrawOverlay();
+    }
     OverlayHost::EndFrame();
+    // One window frame = one frame the overlay actually drew in.
+    CloseOverlayPerfWindow();
 }
 
 void FlexGravityMod::DrawOverlay() {
@@ -156,8 +161,14 @@ void FlexGravityMod::DrawOverlay() {
         if (ball) {
             // Surfaces first: they are the context the lines and the arrow are
             // read against.
-            UpdateEquipotentials(ball);
-            DrawEquipotentials(draw, renderContext, ball);
+            {
+                FlexGravityMod::PhaseScope scope(*this, PerfUpdateEquipotentials);
+                UpdateEquipotentials(ball);
+            }
+            {
+                FlexGravityMod::PhaseScope scope(*this, PerfDrawEquipotentials);
+                DrawEquipotentials(draw, renderContext, ball);
+            }
         }
     }
     if (m_EnableFieldLines) {
@@ -165,8 +176,14 @@ void FlexGravityMod::DrawOverlay() {
         if (ball) {
             // Field lines go first: they are the background, the arrow is the
             // thing that must stay readable on top of them.
-            UpdateFieldLines();
-            DrawFieldLines(draw, renderContext, ball);
+            {
+                FlexGravityMod::PhaseScope scope(*this, PerfUpdateFieldLines);
+                UpdateFieldLines();
+            }
+            {
+                FlexGravityMod::PhaseScope scope(*this, PerfDrawFieldLines);
+                DrawFieldLines(draw, renderContext, ball);
+            }
         }
     }
 #endif
@@ -174,6 +191,7 @@ void FlexGravityMod::DrawOverlay() {
     // lines were on, "as the reference the lines are read against", which made
     // turning ShowGVector off look broken while the lines were enabled.
     if (m_ShowGVector) {
+        FlexGravityMod::PhaseScope scope(*this, PerfDrawArrow);
         DrawGravityArrow(draw, renderContext);
     }
     // Exactly what the two overlays added to the draw list.  Everything else in
@@ -181,11 +199,10 @@ void FlexGravityMod::DrawOverlay() {
     m_OverlayVertices = draw->VtxBuffer.Size - verticesBefore;
 
     // One-shot diagnostic for "the switch is on but nothing appears": the
-    // overlay ran, yet the arrow never produced a draw.  LogAlways ignores the
-    // log switches so this reaches ModLoader.log on a normal install.
+    // overlay ran, yet the arrow never produced a draw.  Logged once per level.
     if (m_ShowGVector && m_OverlayDrawn == 0 && m_OverlayFrames >= 120 && !m_OverlayDrawWarned) {
         m_OverlayDrawWarned = true;
-        LogAlways("overlay: DrawOverlay runs but the arrow never drew (frames=%d noBall=%d "
+        LogWarn("overlay: DrawOverlay runs but the arrow never drew (frames=%d noBall=%d "
                   "noProjection=%d hidden=%d display=%.0fx%.0f context=%dx%d)",
                   m_OverlayFrames, m_OverlayNoBall, m_OverlayNoProjection, m_OverlayHidden,
                   m_OverlayDisplayWidth, m_OverlayDisplayHeight, m_OverlayContextWidth,

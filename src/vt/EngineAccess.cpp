@@ -46,23 +46,6 @@ void FlexGravityMod::LogWarn(const char *fmt, ...) {
     logger->Warn("[FlexGravity] %s", buffer);
 }
 
-void FlexGravityMod::LogAlways(const char *fmt, ...) {
-    if (!m_BML) {
-        return;
-    }
-    ILogger *logger = GetLogger();
-    if (!logger) {
-        return;
-    }
-
-    char buffer[2048] = {};
-    va_list args;
-    va_start(args, fmt);
-    vsnprintf(buffer, sizeof(buffer), fmt, args);
-    va_end(args);
-    logger->Warn("[FlexGravity] %s", buffer);
-}
-
 void FlexGravityMod::Warn(const std::string &message) {
     AppendWarning(m_Scan, message);
     LogWarn("%s", message.c_str());

@@ -7,6 +7,7 @@ enum class DebugAction {
     List,
     FieldStatus,
     Viz,
+    Perf,
     Custom,
     Expr,
     Domain,
@@ -28,6 +29,7 @@ constexpr DebugCommand kDebugCommands[] = {
         {"list", "list", DebugAction::List},
         {"fstatus", "fstatus", DebugAction::FieldStatus},
         {"viz", "viz", DebugAction::Viz},
+        {"perf", "perf", DebugAction::Perf},
         {"custom", "custom [at x y z]", DebugAction::Custom},
         {"expr", "expr [at x y z] <expr>", DebugAction::Expr},
         {"domain", "domain [at x y z] <expression>", DebugAction::Domain},
@@ -218,6 +220,9 @@ void FlexGravityCommand::Execute(IBML *bml, const std::vector<std::string> &args
             break;
         case DebugAction::Viz:
             m_Mod->PrintVizStatus(bml);
+            break;
+        case DebugAction::Perf:
+            m_Mod->PrintPerfStatus(bml);
             break;
         case DebugAction::Custom:
         case DebugAction::Expr:

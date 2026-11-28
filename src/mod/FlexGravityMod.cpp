@@ -1,5 +1,7 @@
 #include "mod/FlexGravityMod.h"
 
+#include "vt/StepHook.h"
+
 #if defined(FLEXGRAVITY_LEGACY_BML)
 #include "bml-old/BmlLegacyOverlay.h"
 #endif
@@ -45,8 +47,10 @@ void FlexGravityMod::OnLoad() {
         }
 
         // Debug overlay.  All of these live in Debug and default to off/safe.
+        // Both switches are required: LogEnabled() is DebugMode && EnableLog, so a
+        // config with EnableLog alone still writes nothing.
         ReadSwitch(config, "EnableLog",
-                   "Write detailed diagnostics to ModLoader.log",
+                   "Write detailed diagnostics to ModLoader.log (needs DebugMode)",
                    m_EnableLog);
         ReadSwitch(config, "ShowGVector",
                    "Draw a blue arrow at the active ball, showing the direction and the absolute value of total gravity.",
@@ -83,6 +87,11 @@ void FlexGravityMod::OnLoad() {
     // The command is always registered; the debug subcommands check DebugMode
     // themselves, so turning it on/off takes effect immediately.
     m_BML->RegisterCommand(new FlexGravityCommand(this));
+
+    // Stage C probe: observe the physics manager's per-frame step.  Counts only,
+    // so the simulated result is identical to a build without it.
+    SetupStepHook();
+    LogWarn("physics step hook: %s", stephook::Status());
 
 #if defined(FLEXGRAVITY_LEGACY_BML)
     // The original loader owns no ImGui context: create ours and register the
